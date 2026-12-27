@@ -1,0 +1,24 @@
+namespace interop
+
+/// Replay the broker replies on stdin and print each outgoing packet in hex.
+fn main() needs { std.sys.Stdio } fails { mqtt.Error, std.sys.IoError } {
+    let c = mqtt.Client.new(mqtt.Options { client_id: "weather" })?
+    c.connection_opened(0)
+    let connect = c.output()
+    std.sys.Stdio.write_out("${std.enc.hex_str(connect)}\n")?
+    c.sent(connect.len())
+    let replies = std.sys.Stdio.read_all_bytes(4096)?
+    if replies.len() < 4 { return }
+    let handshake = c.feed(replies.view_of()[0..4], 1)
+    if handshake.len() != 1 || !(handshake[0] is .Connected) { return }
+    c.subscribe("weather/+/temperature", .AtLeastOnce, 2)?
+    let sub = c.output()
+    std.sys.Stdio.write_out("${std.enc.hex_str(sub)}\n")?
+    c.sent(sub.len())
+    let events = c.feed(replies.view_of()[4..replies.len()], 3)
+    for event in events {
+        if event is .Received(message) {
+            std.sys.Stdio.write_out("${message.topic} ${std.enc.hex_str(message.payload)}\n")?
+        }
+    }
+}

@@ -1,0 +1,74 @@
+/// Changed copies of valid input, with a fixed seed. Nothing here may trap or grow without bound.
+namespace mqtt
+
+priv struct Mangler { state: u64 }
+
+/// A number below `bound`.
+@overflow(wrap) priv fn Mangler.below(mut m: Mangler, bound: u64) -> u64 {
+    m.state = m.state * 6364136223846793005 + 1442695040888963407
+    (m.state >> 33) % std.num.max(bound, 1)
+}
+
+/// A changed copy of `seed`: flipped bits, telling values, cut, repeated and removed parts.
+priv fn Mangler.change(mut m: Mangler, seed: [u8]) -> Vec<u8> {
+    let out = seed.to_vec()
+    for _ in 0..1 + m.below(4) {
+        if out.is_empty() { out.push(m.below(256).to_u8()) }
+        let at = m.below(out.len())
+        match m.below(8) {
+            0 => out[at] = out[at] ^ (1u64 << m.below(8)).to_u8()
+            1 => out[at] = [0u8, 1, 2, 3, 127, 128, 254, 255][m.below(8)]
+            2 => {
+                let fill = [0u8, 255][m.below(2)]
+                for i in at..std.num.min(at + 1 + m.below(8), out.len()) { out[i] = fill }
+            }
+            3 => out.truncate(at)
+            4 => { for i in at..std.num.min(at + 1 + m.below(64), out.len()) { out.push(out[i]) } }
+            5 => {
+                let next: Vec<u8> = out.view_of()[0..at].to_vec()
+                for i in std.num.min(at + 1 + m.below(16), out.len())..out.len() { next.push(out[i]) }
+                out = next
+            }
+            6 => { for i in at..std.num.min(at + 1 + m.below(16), out.len()) { out[i] = m.below(256).to_u8() } }
+            _ => out.push(m.below(256).to_u8())
+        }
+    }
+    out
+}
+
+test "changed packets of a broker are read or end the connection" {
+    let seeds: Vec<Vec<u8>> = [
+        std.bytes.of_str("\x20\x02\x00\x00"),
+        // Three publishes, an acknowledgement, a subscription's answer and the answer to a ping.
+        [
+            0x30u8, 0x08, 0x00, 0x03, 0x61, 0x2f, 0x62, 0x78, 0x79, 0x7a, 0x32, 0x0a, 0x00, 0x03, 0x61, 0x2f, 0x62, 0x00, 0x07,
+            0x78, 0x79, 0x7a, 0x40, 0x02, 0x00, 0x01, 0x90, 0x03, 0x00, 0x02, 0x00, 0xd0, 0x00,
+        ].to_vec(),
+    ]
+    let m = Mangler { state: 31 }
+    let received = 0u64
+    for round in 0u64..5_000 {
+        let c = try Client.new(Options { client_id: "t", max_incoming_bytes: 4096 })
+        let .Ok(client) = move c else { assert false; return }
+        client.connection_opened(1)
+        // Mostly a broker that accepts, so that what follows reaches a connected client.
+        if m.below(8) == 0 { let _ = client.feed(m.change(seeds[0]), 2) } else { let _ = client.feed(seeds[0], 2) }
+        let _ = try client.subscribe("a/#", .AtLeastOnce, 2)
+        let _ = try client.publish(Message { topic: "a/b", payload: [1u8], qos: .AtLeastOnce, retain: false }, 2)
+        let input = m.change(seeds[1])
+        let at = 0u64
+        while at < input.len() {
+            let n = 1 + m.below(input.len() - at)
+            for e in client.feed(input.view_range(at, at + n), 3) {
+                if e is .Received(message) {
+                    received += 1
+                    assert message.topic.len() + message.payload.len() <= 4096
+                }
+            }
+            at += n
+        }
+        let _ = client.tick(4)
+        client.sent(client.output().len())
+    }
+    assert received > 0
+}

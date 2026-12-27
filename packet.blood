@@ -1,0 +1,138 @@
+namespace mqtt
+
+priv const MAX_REMAINING: u64 = 268_435_455
+
+/// Whether a topic can be published to.
+pub fn valid_topic(topic: str) -> bool {
+    if topic.is_empty() || topic.len() > 65_535 { return false }
+    for i in 0..topic.len() {
+        let b = topic.byte(i)
+        if b == 0 || b == 35 || b == 43 { return false }
+    }
+    true
+}
+
+/// Whether a subscription filter has `+` and `#` only where MQTT allows them.
+pub fn valid_filter(filter: str) -> bool {
+    let n = filter.len()
+    if n == 0 || n > 65_535 { return false }
+    for i in 0..n {
+        let b = filter.byte(i)
+        if b == 0 { return false }
+        if b == 35 || b == 43 {
+            if i > 0 && filter.byte(i - 1) != 47 { return false }
+            if b == 35 && i + 1 != n { return false }
+            if b == 43 && i + 1 < n && filter.byte(i + 1) != 47 { return false }
+        }
+    }
+    true
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, first: u8, remaining: u64) {
+    out.push_byte(first)
+    let rest = remaining
+    while true {
+        let digit = (rest % 128).to_u8()
+        rest = rest / 128
+        if rest == 0 {
+            out.push_byte(digit)
+            break
+        }
+        out.push_byte(digit + 128)
+    }
+}
+
+priv fn qos_bits(qos: Qos) -> u8 {
+    match qos {
+        .AtMostOnce => 0,
+        .AtLeastOnce => 1,
+    }
+}
+
+priv fn push_publish(mut out: std.bytes.Bytes, message: Message, id: u16, duplicate: bool) {
+    let remaining = 2 + message.topic.len() + message.payload.len()
+    let first: u8 = 0x30 + qos_bits(message.qos) * 2
+    if message.qos is .AtLeastOnce {
+        remaining = remaining + 2
+        if duplicate { first = first + 8 }
+    }
+    if message.retain { first = first + 1 }
+    push_header(mut out, first, remaining)
+    push_text(mut out, message.topic)
+    if message.qos is .AtLeastOnce { out.push_u16_be(id) }
+    out.push_bytes(message.payload)
+}
+
+priv fn push_connect(mut out: std.bytes.Bytes, options: Options) {
+    let flags: u8 = 2
+    let remaining = 10 + 2 + options.client_id.len()
+    if options.will is .Some(will) {
+        flags = flags + 4 + qos_bits(will.qos) * 8
+        if will.retain { flags = flags + 32 }
+        remaining = remaining + 4 + will.topic.len() + will.payload.len()
+    }
+    if options.username is .Some(user) {
+        flags = flags + 128
+        remaining = remaining + 2 + user.len()
+    }
+    if options.password is .Some(password) {
+        flags = flags + 64
+        remaining = remaining + 2 + password.len()
+    }
+    push_header(mut out, 0x10, remaining)
+    push_text(mut out, "MQTT")
+    out.push_byte(4)
+    out.push_byte(flags)
+    out.push_u16_be(options.keep_alive_s)
+    push_text(mut out, options.client_id)
+    if options.will is .Some(will) {
+        push_text(mut out, will.topic)
+        out.push_u16_be(will.payload.len().to_u16())
+        out.push_bytes(will.payload)
+    }
+    if options.username is .Some(user) { push_text(mut out, user) }
+    if options.password is .Some(password) { push_text(mut out, password) }
+}
+
+priv fn push_subscribe(mut out: std.bytes.Bytes, id: u16, filter: str, qos: Qos) {
+    push_header(mut out, 0x82, 5 + filter.len())
+    out.push_u16_be(id)
+    push_text(mut out, filter)
+    out.push_byte(qos_bits(qos))
+}
+
+priv enum Frame {
+    /// More bytes are needed.
+    Partial,
+    Bad(CloseReason),
+    /// The first byte, and where the rest of the packet starts and ends.
+    Whole { first: u8, start: u64, end: u64 },
+}
+
+priv fn frame(data: [u8], limit: u64) -> Frame {
+    if data.len() < 2 { return .Partial }
+    let remaining: u64 = 0
+    let scale: u64 = 1
+    let at: u64 = 1
+    while true {
+        if at >= data.len() { return .Partial }
+        let b = data[at]
+        remaining = remaining + (b % 128).to_u64() * scale
+        at = at + 1
+        if b < 128 { break }
+        if at > 4 { return .Bad(.ProtocolError) }
+        scale = scale * 128
+    }
+    if remaining > limit { return .Bad(.PacketTooLarge) }
+    if data.len() - at < remaining { return .Partial }
+    .Whole { first: data[0], start: at, end: at + remaining }
+}
+
+priv fn read_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() * 256 + data[at + 1].to_u16()
+}

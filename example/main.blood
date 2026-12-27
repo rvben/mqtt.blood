@@ -1,0 +1,14 @@
+namespace example
+
+fn main() needs { std.sys.Stdio } fails { mqtt.Error, std.sys.IoError } {
+    let c = mqtt.Client.new(mqtt.Options { client_id: "weather" })?
+    c.connection_opened(0)
+    // The transport writes CONNECT, then the broker replies with CONNACK.
+    let written = c.output().len()
+    c.sent(written)
+    let events = c.feed(b"\x20\x02\x00\x00", 1)
+    if events.len() == 1 && events[0] is .Connected {
+        c.subscribe("weather/+/temperature", .AtLeastOnce, 2)?
+        std.sys.Stdio.write_out("Connected. SUBSCRIBE ready to send.\n")?
+    }
+}

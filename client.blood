@@ -1,0 +1,350 @@
+namespace mqtt
+
+priv const CONNECT_TIMEOUT_MS: u64 = 10_000
+priv const ACK_TIMEOUT_MS: u64 = 30_000
+priv const FIRST_DELAY_MS: u64 = 1_000
+priv const MAX_DELAY_MS: u64 = 60_000
+/// A connection that lasted this long resets the reconnect delay.
+priv const STABLE_MS: u64 = 30_000
+priv const MAX_SUBSCRIPTIONS: u64 = 64
+
+/// A QoS 1 message that the broker has not acknowledged.
+priv struct Queued {
+    priv id: u16
+    priv message: Message
+    /// When it was written to the output of this connection.
+    priv sent_ms: Option<u64>
+    /// Whether any connection ever carried it, which marks a resend.
+    priv sent_before: bool
+}
+
+priv struct Subscription {
+    priv filter: str
+    priv qos: Qos
+    priv id: u16
+}
+
+/// The protocol state of one broker session. Times are milliseconds of any
+/// steady clock of the caller.
+pub struct Client {
+    priv options: Options
+    priv state: State
+    priv input: std.bytes.Bytes
+    priv out: std.bytes.Bytes
+    priv queue: Vec<Queued>
+    priv queued_bytes: u64
+    priv subscriptions: Vec<Subscription>
+    priv next_id: u16
+    priv retry_at_ms: u64
+    priv delay_ms: u64
+    priv since_ms: u64
+    priv last_write_ms: u64
+    priv ping_sent_ms: Option<u64>
+    priv closing: Option<CloseReason>
+    priv stopped: bool
+}
+
+/// A client that asks to connect at its first `tick`.
+pub fn Client.new(move options: Options) -> Client fails { Error } {
+    if options.password.is_some() && options.username.is_none() { fail .BadOptions }
+    if options.client_id.len() > 65_535 { fail .BadOptions }
+    // Packet ids are 16 bits, and every held message needs its own.
+    if options.max_queued > 65_000 { fail .BadOptions }
+    if options.username is .Some(u) { if u.len() > 65_535 { fail .BadOptions } }
+    if options.password is .Some(p) { if p.len() > 65_535 { fail .BadOptions } }
+    if options.will is .Some(w) {
+        if !valid_topic(w.topic) || w.payload.len() > 65_535 { fail .BadOptions }
+    }
+    Client {
+        options,
+        state: .Disconnected,
+        input: std.bytes.Bytes.new(),
+        out: std.bytes.Bytes.new(),
+        queue: Vec.new(),
+        queued_bytes: 0,
+        subscriptions: Vec.new(),
+        next_id: 0,
+        retry_at_ms: 0,
+        delay_ms: 0,
+        since_ms: 0,
+        last_write_ms: 0,
+        ping_sent_ms: .None,
+        closing: .None,
+        stopped: false,
+    }
+}
+
+/// Where the client stands.
+pub fn Client.state(c: Client) -> State { c.state }
+
+/// Bytes waiting to be sent, in order.
+pub fn Client.output(c: Client) -> [u8] { c.out.view_of() }
+
+/// Removes the first `n` bytes of the output, after they were sent.
+pub fn Client.sent(mut c: Client, n: u64) {
+    c.out.consume(std.num.min(n, c.out.len()))
+}
+
+/// QoS 1 messages that are not yet acknowledged.
+pub fn Client.queued(c: Client) -> u64 { c.queue.len() }
+
+priv fn Client.fresh_id(mut c: Client) -> u16 {
+    while true {
+        c.next_id = if c.next_id == 65_535 { 1 } else { c.next_id + 1 }
+        let used = false
+        for q in c.queue { if q.id == c.next_id { used = true } }
+        for s in c.subscriptions { if s.id == c.next_id { used = true } }
+        if !used { break }
+    }
+    c.next_id
+}
+
+/// The transport is connected: writes CONNECT.
+pub fn Client.connection_opened(mut c: Client, now_ms: u64) {
+    c.input.clear()
+    c.out.clear()
+    c.state = .Connecting
+    c.since_ms = now_ms
+    c.last_write_ms = now_ms
+    c.ping_sent_ms = .None
+    c.closing = .None
+    c.stopped = false
+    push_connect(mut c.out, c.options)
+}
+
+/// The transport is closed or could not be opened. Sets when to retry.
+pub fn Client.connection_lost(mut c: Client, now_ms: u64) {
+    let stable = c.state is .Connected && now_ms >= c.since_ms && now_ms - c.since_ms >= STABLE_MS
+    c.delay_ms = if stable || c.delay_ms == 0 { FIRST_DELAY_MS } else { std.num.min(c.delay_ms * 2, MAX_DELAY_MS) }
+    c.retry_at_ms = now_ms + c.delay_ms
+    c.state = .Disconnected
+    c.closing = .None
+    c.ping_sent_ms = .None
+    c.input.clear()
+    c.out.clear()
+    for q in mut c.queue { q.sent_ms = .None }
+}
+
+/// Writes DISCONNECT, after which the broker drops the will. Send the output,
+/// close the transport and call no more `tick`.
+pub fn Client.disconnect(mut c: Client) {
+    if c.state is .Connected { push_header(mut c.out, 0xE0, 0) }
+    c.state = .Disconnected
+    c.stopped = true
+}
+
+/// Publishes a message. A QoS 1 message is kept until acknowledged, also while
+/// disconnected, and a newer retained message replaces an unsent one of the same
+/// topic. Returns false when a QoS 0 message is dropped because there is no
+/// connection or the output is full.
+pub fn Client.publish(mut c: Client, move message: Message, now_ms: u64) -> bool fails { Error } {
+    if !valid_topic(message.topic) { fail .BadTopic }
+    let size = message.topic.len() + message.payload.len()
+    if size > MAX_REMAINING - 4 { fail .TooLarge }
+    let connected = c.state is .Connected
+    if message.qos is .AtMostOnce {
+        if !connected || c.out.len() > c.options.max_output_bytes { return false }
+        push_publish(mut c.out, message, 0, false)
+        c.last_write_ms = now_ms
+        return true
+    }
+    if size > c.options.max_queued_bytes { fail .TooLarge }
+    if message.retain {
+        let i: u64 = 0
+        while i < c.queue.len() {
+            if c.queue[i].sent_ms.is_none() && c.queue[i].message.retain && c.queue[i].message.topic == message.topic {
+                c.queued_bytes = c.queued_bytes - message_size(c.queue[i].message)
+                let _ = try std.Vec.remove(mut c.queue, i)
+            } else {
+                i = i + 1
+            }
+        }
+    }
+    if c.queue.len() >= c.options.max_queued || c.queued_bytes + size > c.options.max_queued_bytes {
+        fail .QueueFull
+    }
+    let id = c.fresh_id()
+    let sent_ms: Option<u64> = .None
+    if connected {
+        push_publish(mut c.out, message, id, false)
+        c.last_write_ms = now_ms
+        sent_ms = .Some(now_ms)
+    }
+    c.queued_bytes = c.queued_bytes + size
+    c.queue.push(Queued { id, message, sent_ms, sent_before: connected })
+    true
+}
+
+priv fn message_size(m: Message) -> u64 { m.topic.len() + m.payload.len() }
+
+/// Subscribes now and again after every reconnect.
+pub fn Client.subscribe(mut c: Client, filter: str, qos: Qos, now_ms: u64) fails { Error } {
+    if !valid_filter(filter) { fail .BadTopic }
+    for s in c.subscriptions { if s.filter == filter { return } }
+    if c.subscriptions.len() >= MAX_SUBSCRIPTIONS { fail .QueueFull }
+    let id = c.fresh_id()
+    if c.state is .Connected {
+        push_subscribe(mut c.out, id, filter, qos)
+        c.last_write_ms = now_ms
+    }
+    c.subscriptions.push(Subscription { filter: filter.clone(), qos, id })
+}
+
+priv fn Client.resume_session(mut c: Client, now_ms: u64) {
+    for s in c.subscriptions { push_subscribe(mut c.out, s.id, s.filter, s.qos) }
+    for q in mut c.queue {
+        push_publish(mut c.out, q.message, q.id, q.sent_before)
+        q.sent_ms = .Some(now_ms)
+        q.sent_before = true
+    }
+    c.last_write_ms = now_ms
+}
+
+priv fn Client.fail_connection(mut c: Client, reason: CloseReason, mut events: Vec<Event>) {
+    c.closing = .Some(reason)
+    c.input.clear()
+    events.push(.Close(reason))
+}
+
+/// Handles one packet. False means that the packet breaks the protocol.
+priv fn Client.packet(mut c: Client, first: u8, body: [u8], now_ms: u64, mut events: Vec<Event>) -> bool {
+    let kind = first / 16
+    let flags = first % 16
+    if c.state is .Connecting {
+        if first != 0x20 || body.len() != 2 || body[0] > 1 { return false }
+        if body[1] == 0 {
+            c.state = .Connected
+            c.since_ms = now_ms
+            c.resume_session(now_ms)
+            events.push(.Connected)
+            return true
+        }
+        let refusal: Refusal = match body[1] {
+            1 => .ProtocolVersion,
+            2 => .ClientId,
+            3 => .Unavailable,
+            4 => .BadLogin,
+            5 => .NotAuthorized,
+            _ => return false,
+        }
+        events.push(.Refused(refusal))
+        c.fail_connection(.Refused, mut events)
+        return true
+    }
+    if kind == 3 {
+        let qos = flags / 2 % 4
+        if qos > 1 || body.len() < 2 { return false }
+        let topic_end = 2 + read_u16(body, 0).to_u64()
+        let start = topic_end + if qos == 1 { 2u64 } else { 0u64 }
+        if start > body.len() { return false }
+        let topic = try std.text.from_utf8_slice(body[2..topic_end])
+        let .Ok(name) = move topic else { return false }
+        if !valid_topic(name) { return false }
+        if qos == 1 {
+            let id = read_u16(body, topic_end)
+            if id == 0 { return false }
+            push_header(mut c.out, 0x40, 2)
+            c.out.push_u16_be(id)
+            c.last_write_ms = now_ms
+        }
+        let payload: Vec<u8> = Vec.with_capacity(body.len() - start)
+        for i in start..body.len() { payload.push(body[i]) }
+        let level: Qos = if qos == 1 { .AtLeastOnce } else { .AtMostOnce }
+        events.push(.Received(Message { topic: name, payload, qos: level, retain: flags % 2 == 1 }))
+        return true
+    }
+    if flags != 0 { return false }
+    if kind == 4 {
+        if body.len() != 2 { return false }
+        let id = read_u16(body, 0)
+        for i in 0..c.queue.len() {
+            if c.queue[i].id == id {
+                c.queued_bytes = c.queued_bytes - message_size(c.queue[i].message)
+                let _ = try std.Vec.remove(mut c.queue, i)
+                break
+            }
+        }
+        return true
+    }
+    if kind == 9 {
+        if body.len() != 3 { return false }
+        let id = read_u16(body, 0)
+        if body[2] == 0x80 {
+            for s in c.subscriptions {
+                if s.id == id { events.push(.SubscribeRefused(s.filter.clone())) }
+            }
+        } else if body[2] > 2 {
+            return false
+        }
+        return true
+    }
+    if kind == 13 {
+        if body.len() != 0 { return false }
+        c.ping_sent_ms = .None
+        return true
+    }
+    false
+}
+
+/// Takes bytes from the broker and returns what they amount to. After a `Close`
+/// event further bytes are ignored.
+pub fn Client.feed(mut c: Client, data: [u8], now_ms: u64) -> Vec<Event> {
+    let events: Vec<Event> = Vec.new()
+    if c.state is .Disconnected || c.closing.is_some() { return events }
+    c.input.push_bytes(data)
+    let at: u64 = 0
+    while c.closing.is_none() {
+        let view = c.input.view_of()
+        match frame(view[at..view.len()], c.options.max_incoming_bytes) {
+            .Partial => break,
+            .Bad(reason) => c.fail_connection(reason, mut events),
+            .Whole { first, start, end } => {
+                let body: Vec<u8> = Vec.with_capacity(end - start)
+                for i in at + start..at + end { body.push(c.input.view_of()[i]) }
+                at = at + end
+                if !c.packet(first, body, now_ms, mut events) {
+                    c.fail_connection(.ProtocolError, mut events)
+                }
+            },
+        }
+    }
+    if c.closing.is_none() { c.input.consume(at) }
+    events
+}
+
+/// Call a few times a second. Sends pings and reports timeouts and the time to
+/// reconnect.
+pub fn Client.tick(mut c: Client, now_ms: u64) -> Tick {
+    if c.stopped { return .Idle }
+    if c.closing is .Some(reason) { return .Close(reason) }
+    match c.state {
+        .Disconnected => {
+            if now_ms < c.retry_at_ms { return .Idle }
+            // One request to connect per delay, should the caller not answer.
+            c.retry_at_ms = now_ms + std.num.max(c.delay_ms, CONNECT_TIMEOUT_MS)
+            .Connect
+        },
+        .Connecting => {
+            if now_ms >= c.since_ms + CONNECT_TIMEOUT_MS { .Close(.Timeout) } else { .Idle }
+        },
+        .Connected => {
+            for q in c.queue {
+                if q.sent_ms is .Some(at) {
+                    if now_ms >= at + ACK_TIMEOUT_MS { return .Close(.Timeout) }
+                }
+            }
+            let interval = c.options.keep_alive_s.to_u64() * 1000
+            if interval == 0 { return .Idle }
+            if c.ping_sent_ms is .Some(at) {
+                return if now_ms >= at + interval { .Close(.Timeout) } else { .Idle }
+            }
+            // Ping well before the broker's limit of one and a half intervals.
+            if now_ms >= c.last_write_ms + interval * 3 / 4 {
+                push_header(mut c.out, 0xC0, 0)
+                c.ping_sent_ms = .Some(now_ms)
+                c.last_write_ms = now_ms
+            }
+            .Idle
+        },
+    }
+}

@@ -1,0 +1,113 @@
+/// An MQTT 3.1.1 client. The caller owns the connection and the clock.
+namespace mqtt
+
+/// The port of MQTT without TLS.
+pub const DEFAULT_PORT: u16 = 1883
+
+/// The delivery guarantee of a message. QoS 2 is not offered.
+@derive(Copy, Eq, Show)
+pub enum Qos {
+    AtMostOnce,
+    AtLeastOnce,
+}
+
+/// A message to publish or one that arrived.
+pub struct Message {
+    pub topic: str
+    pub payload: Vec<u8>
+    pub qos: Qos = .AtMostOnce
+    pub retain: bool = false
+}
+
+/// A retained text message.
+pub fn retained(topic: str, payload: str) -> Message {
+    Message { topic: topic.clone(), payload: std.bytes.of_str(payload), qos: .AtLeastOnce, retain: true }
+}
+
+/// Settings of a connection, with the bounds of the client's memory.
+pub struct Options {
+    pub client_id: str
+    pub username: Option<str> = .None
+    pub password: Option<str> = .None
+    pub keep_alive_s: u16 = 30
+    /// Published by the broker when the connection dies.
+    pub will: Option<Message> = .None
+    /// Messages held until the broker acknowledges them.
+    pub max_queued: u64 = 512
+    /// Payload and topic bytes of those messages together.
+    pub max_queued_bytes: u64 = 8_388_608
+    /// Unsent output above which QoS 0 messages are dropped.
+    pub max_output_bytes: u64 = 4_194_304
+    /// The largest packet accepted from the broker.
+    pub max_incoming_bytes: u64 = 262_144
+}
+
+/// Why a call was refused.
+@derive(Eq, Show)
+pub enum Error {
+    /// The topic or filter is empty, too long or has wildcards out of place.
+    BadTopic,
+    /// The message exceeds what the queue or a packet can hold.
+    TooLarge,
+    /// Too many unacknowledged messages or subscriptions.
+    QueueFull,
+    /// The options contradict the protocol, such as a password without a user.
+    BadOptions,
+}
+
+/// Why the connection has to be closed.
+@derive(Copy, Eq, Show)
+pub enum CloseReason {
+    /// The broker sent something that is not MQTT 3.1.1.
+    ProtocolError,
+    /// The broker sent a packet above `max_incoming_bytes`.
+    PacketTooLarge,
+    /// The broker refused the login.
+    Refused,
+    /// No CONNACK, ping response or publish acknowledgement in time.
+    Timeout,
+}
+
+/// The broker's answer to a refused CONNECT.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    ProtocolVersion,
+    ClientId,
+    Unavailable,
+    BadLogin,
+    NotAuthorized,
+}
+
+/// What `Client.feed` found in the received bytes.
+pub enum Event {
+    /// The broker accepted the connection. Publish state and discovery now.
+    Connected,
+    /// The broker refused it. A `Close` follows.
+    Refused(Refusal),
+    /// A message on a subscribed topic.
+    Received(Message),
+    /// The broker refused a subscription.
+    SubscribeRefused(str),
+    /// Close the connection, then call `Client.connection_lost`.
+    Close(CloseReason),
+}
+
+/// What `Client.tick` asks the caller to do.
+@derive(Copy, Eq, Show)
+pub enum Tick {
+    Idle,
+    /// Open a connection, then call `Client.connection_opened`, or
+    /// `Client.connection_lost` when that fails.
+    Connect,
+    /// Close the connection, then call `Client.connection_lost`.
+    Close(CloseReason),
+}
+
+/// Where the client stands.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Disconnected,
+    /// CONNECT is sent and CONNACK is awaited.
+    Connecting,
+    Connected,
+}

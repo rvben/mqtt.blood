@@ -1,0 +1,46 @@
+# mqtt
+
+Use MQTT 3.1.1 in Blood with caller-managed networking.
+
+## Install
+
+```sh
+blood pkg add github:rvben/mqtt.blood@v0.1.0 --name mqtt
+```
+
+This workspace uses Blood 0.0.23.
+
+## Usage
+
+The client implements clean sessions, QoS 0 and 1, retained messages, wills,
+subscriptions and keepalive. You own the socket, TLS, the clock and the event loop.
+
+Call `tick(now_ms)` to get the next action. On a successful connection call
+`connection_opened`. Write `output()` to the transport and pass the actual number
+of bytes written to `sent`, including after a partial write. Feed incoming chunks
+to `feed` and handle the returned events. On a disconnect call `connection_lost`
+and keep ticking for reconnects. Use one monotonic millisecond clock throughout.
+
+The example simulates a broker accepting CONNECT and queues a subscription.
+See [the packet tests](mqtt_tests.blood) for publish, retry and acknowledgement
+flows. MQTT 5 and QoS 2 are outside this client’s scope.
+
+Run [the example](example/main.blood) with `make example`. Expected output
+
+```text
+Connected. SUBSCRIBE ready to send.
+```
+
+## Checks
+
+`make check` runs type checking, lint, tests and the example. `make outside`
+checks the current commit in a separate project. After a release, `make installed`
+installs the tagged dependency in an empty package cache and checks its output.
+
+`make interop` runs a local Mosquitto broker and checks CONNECT, SUBSCRIBE
+and a message from a second publisher. It needs Python 3, `mosquitto` and
+`mosquitto_pub` on PATH.
+
+## License
+
+[MIT](LICENSE).

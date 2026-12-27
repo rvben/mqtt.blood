@@ -1,0 +1,335 @@
+namespace mqtt
+
+fn options() -> Options { Options { client_id: "nvr", keep_alive_s: 20 } }
+
+fn client(move o: Options) -> Client {
+    match try Client.new(move o) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            client(options())
+        },
+    }
+}
+
+fn bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { out.push(b) }
+    out
+}
+
+/// Everything waiting to be sent, removed from the client.
+fn drain(mut c: Client) -> Vec<u8> {
+    let out = bytes(c.output())
+    c.sent(out.len())
+    out
+}
+
+fn connack(code: u8) -> Vec<u8> { [0x20, 2, 0, code] }
+
+/// A client past CONNACK, with its output drained.
+fn connected(move o: Options) -> Client {
+    let c = client(move o)
+    c.connection_opened(0)
+    let _ = drain(mut c)
+    let ack = connack(0)
+    let events = c.feed(ack, 0)
+    assert events.len() == 1 && events[0] is .Connected
+    c
+}
+
+fn publish(mut c: Client, topic: str, payload: str, qos: Qos, now_ms: u64) -> bool {
+    let message = Message { topic: topic.clone(), payload: std.bytes.of_str(payload), qos }
+    match try c.publish(move message, now_ms) {
+        .Ok(sent) => sent,
+        .Err(_) => {
+            assert false
+            false
+        },
+    }
+}
+
+fn subscribe(mut c: Client, filter: str) {
+    assert (try c.subscribe(filter, .AtLeastOnce, 0)).is_ok()
+}
+
+fn same(a: [u8], b: [u8]) -> bool { std.bytes.eq(a, b) }
+
+test "CONNECT carries will, user and password as the specification lays them out" {
+    let c = client(Options {
+        client_id: "ab",
+        username: .Some("u"),
+        password: .Some("pw"),
+        keep_alive_s: 30,
+        will: .Some(retained("w/t", "off")),
+    })
+    assert c.tick(0) is .Connect
+    c.connection_opened(0)
+    let want: Vec<u8> = [
+        0x10, 31,
+        0, 4, 77, 81, 84, 84, 4,
+        // user, password, will retain, will QoS 1, will, clean session
+        0xEE,
+        0, 30,
+        0, 2, 97, 98,
+        0, 3, 119, 47, 116,
+        0, 3, 111, 102, 102,
+        0, 1, 117,
+        0, 2, 112, 119,
+    ]
+    assert same(c.output(), want)
+    assert c.state() is .Connecting
+}
+
+test "PUBLISH, SUBSCRIBE, PINGREQ and DISCONNECT layouts" {
+    let c = connected(options())
+    assert publish(mut c, "a/b", "hi", .AtMostOnce, 0)
+    let want: Vec<u8> = [0x30, 7, 0, 3, 97, 47, 98, 104, 105]
+    assert same(drain(mut c), want)
+
+    subscribe(mut c, "a/+")
+    let want_sub: Vec<u8> = [0x82, 8, 0, 1, 0, 3, 97, 47, 43, 1]
+    assert same(drain(mut c), want_sub)
+
+    assert publish(mut c, "a", "x", .AtLeastOnce, 0)
+    let want_pub: Vec<u8> = [0x32, 6, 0, 1, 97, 0, 2, 120]
+    assert same(drain(mut c), want_pub)
+
+    assert c.tick(14_999) is .Idle
+    assert c.output().len() == 0
+    assert c.tick(15_000) is .Idle
+    let ping: Vec<u8> = [0xC0, 0]
+    assert same(drain(mut c), ping)
+
+    c.disconnect()
+    let bye: Vec<u8> = [0xE0, 0]
+    assert same(drain(mut c), bye)
+    assert c.tick(1_000_000) is .Idle
+}
+
+test "a long message uses the multi-byte length" {
+    let c = connected(options())
+    let payload: Vec<u8> = Vec.new()
+    for _ in 0..200 { payload.push(7) }
+    let message = Message { topic: "t", payload }
+    assert (try c.publish(move message, 0)).is_ok()
+    let out = drain(mut c)
+    // 203 = 0x4B + 0x80, then 1
+    assert out.len() == 206 && out[0] == 0x30 && out[1] == 203 && out[2] == 1
+}
+
+test "received messages arrive whole however the bytes are split" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let c = connected(options())
+    let wire: Vec<u8> = [
+        0x30, 5, 0, 1, 97, 104, 105,
+        0x33, 7, 0, 1, 98, 0, 9, 111, 107,
+    ]
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < wire.len() {
+        let next = std.num.min(at + 1 + rng.below(5), wire.len())
+        let part = wire.slice(at, next)
+        for e in c.feed(part, 1) {
+            match e {
+                .Received(m) => {
+                    if m.topic == "a" {
+                        assert m.qos is .AtMostOnce && !m.retain && same(m.payload, std.bytes.of_str("hi"))
+                    } else {
+                        assert m.topic == "b" && m.qos is .AtLeastOnce && m.retain && same(m.payload, std.bytes.of_str("ok"))
+                    }
+                    seen = seen + 1
+                },
+                _ => assert false,
+            }
+        }
+        at = next
+    }
+    assert seen == 2
+    let puback: Vec<u8> = [0x40, 2, 0, 9]
+    assert same(drain(mut c), puback)
+}
+
+test "unacknowledged messages are resent with the duplicate flag" {
+    let c = connected(options())
+    assert publish(mut c, "a", "1", .AtLeastOnce, 0)
+    assert publish(mut c, "b", "2", .AtLeastOnce, 0)
+    let _ = drain(mut c)
+    let ack: Vec<u8> = [0x40, 2, 0, 1]
+    assert c.feed(ack, 5).len() == 0
+    assert c.queued() == 1
+
+    c.connection_lost(100)
+    assert c.queued() == 1
+    // Held while there is no connection, and sent for the first time later.
+    assert publish(mut c, "c", "3", .AtLeastOnce, 200)
+    assert c.output().len() == 0
+    c.connection_opened(2_000)
+    let _ = drain(mut c)
+    let yes = connack(0)
+    let _ = c.feed(yes, 2_001)
+    let want: Vec<u8> = [
+        0x3A, 6, 0, 1, 98, 0, 2, 50,
+        0x32, 6, 0, 1, 99, 0, 3, 51,
+    ]
+    assert same(drain(mut c), want)
+}
+
+test "subscriptions come back after a reconnect and refusals are named" {
+    let c = connected(options())
+    subscribe(mut c, "x/#")
+    subscribe(mut c, "x/#")
+    assert drain(mut c).len() == 10
+    let refused: Vec<u8> = [0x90, 3, 0, 1, 0x80]
+    let events = c.feed(refused, 1)
+    assert events.len() == 1
+    match events[0] {
+        .SubscribeRefused(filter) => assert filter == "x/#",
+        _ => assert false,
+    }
+    c.connection_lost(10)
+    c.connection_opened(2_000)
+    let _ = drain(mut c)
+    let yes = connack(0)
+    let _ = c.feed(yes, 2_001)
+    assert drain(mut c).len() == 10
+}
+
+test "the queue is bounded and a newer retained value replaces an unsent one" {
+    let c = client(Options { client_id: "a", max_queued: 3, max_queued_bytes: 40 })
+    assert (try c.publish(retained("s", "1"), 0)).is_ok()
+    assert (try c.publish(retained("s", "2"), 0)).is_ok()
+    assert (try c.publish(retained("s", "3"), 0)).is_ok()
+    assert c.queued() == 1
+    assert publish(mut c, "e", "1", .AtLeastOnce, 0)
+    assert publish(mut c, "e", "2", .AtLeastOnce, 0)
+    let full = try c.publish(retained("other", "x"), 0)
+    assert full is .Err(.QueueFull)
+    // Replacing still works when the queue is full.
+    assert (try c.publish(retained("s", "4"), 0)).is_ok()
+    let huge = try c.publish(retained("s", "0123456789012345678901234567890123456789"), 0)
+    assert huge is .Err(.TooLarge)
+    assert c.queued() == 3
+    // QoS 0 is dropped without a connection.
+    assert !publish(mut c, "z", "1", .AtMostOnce, 0)
+}
+
+test "bad topics, filters and options are refused" {
+    for topic in ["", "a/+", "#"] { assert !valid_topic(topic) }
+    for filter in ["#", "+", "a/#", "+/b", "a/+/c", "/"] { assert valid_filter(filter) }
+    for filter in ["", "a#", "#/a", "a+", "+a/b", "a/#/"] { assert !valid_filter(filter) }
+    let c = client(options())
+    assert (try c.publish(retained("a/+", "x"), 0)) is .Err(.BadTopic)
+    assert (try c.subscribe("a#", .AtMostOnce, 0)) is .Err(.BadTopic)
+    assert (try Client.new(Options { client_id: "a", password: .Some("p") })) is .Err(.BadOptions)
+    assert (try Client.new(Options { client_id: "a", max_queued: 70_000 })) is .Err(.BadOptions)
+    assert (try Client.new(Options { client_id: "a", will: .Some(retained("#", "x")) })) is .Err(.BadOptions)
+}
+
+test "a refused login closes and reconnect delays double up to a minute" {
+    let c = client(options())
+    let now: u64 = 0
+    let wanted: Vec<u64> = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+    for delay in wanted {
+        assert c.tick(now) is .Connect
+        c.connection_opened(now)
+        let no = connack(5)
+        let events = c.feed(no, now)
+        assert events.len() == 2 && events[0] is .Refused(.NotAuthorized) && events[1] is .Close(.Refused)
+        assert c.tick(now) is .Close(.Refused)
+        c.connection_lost(now)
+        assert c.tick(now + delay - 1) is .Idle
+        now = now + delay
+    }
+    // A connection that held resets the delay.
+    assert c.tick(now) is .Connect
+    c.connection_opened(now)
+    let yes = connack(0)
+    let _ = c.feed(yes, now)
+    c.connection_lost(now + 30_000)
+    assert c.tick(now + 30_999) is .Idle
+    assert c.tick(now + 31_000) is .Connect
+}
+
+test "silence from the broker times out" {
+    let c = client(options())
+    c.connection_opened(0)
+    assert c.tick(9_999) is .Idle
+    assert c.tick(10_000) is .Close(.Timeout)
+
+    let p = connected(options())
+    assert p.tick(15_000) is .Idle
+    assert p.tick(34_999) is .Idle
+    assert p.tick(35_000) is .Close(.Timeout)
+
+    let q = connected(options())
+    assert q.tick(15_000) is .Idle
+    let pong: Vec<u8> = [0xD0, 0]
+    let _ = q.feed(pong, 15_100)
+    assert q.tick(29_000) is .Idle
+
+    let a = connected(Options { client_id: "a", keep_alive_s: 0 })
+    assert publish(mut a, "a", "1", .AtLeastOnce, 0)
+    assert a.tick(29_999) is .Idle
+    assert a.tick(30_000) is .Close(.Timeout)
+}
+
+test "packets that are not MQTT close the connection" {
+    let bad: Vec<Vec<u8>> = [
+        [0x30, 0xFF, 0xFF, 0xFF, 0xFF, 1],
+        [0x36, 3, 0, 1, 97],
+        [0x30, 2, 0, 9],
+        [0x30, 3, 0, 1, 43],
+        [0x32, 5, 0, 1, 97, 0, 0],
+        [0x41, 2, 0, 1],
+        [0x40, 1, 0],
+        [0xD0, 1, 0],
+        [0x20, 2, 0, 0],
+        [0x10, 0],
+    ]
+    for packet in bad {
+        let c = connected(options())
+        let events = c.feed(packet, 1)
+        assert events.len() == 1 && events[0] is .Close(.ProtocolError)
+        assert c.tick(1) is .Close(.ProtocolError)
+        assert c.feed(packet, 2).len() == 0
+    }
+    let c = connected(Options { client_id: "a", max_incoming_bytes: 100 })
+    let big: Vec<u8> = [0x30, 101]
+    let events = c.feed(big, 1)
+    assert events.len() == 1 && events[0] is .Close(.PacketTooLarge)
+}
+
+test "random and damaged input never traps" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let samples: Vec<Vec<u8>> = [
+        [0x20, 2, 0, 0],
+        [0x32, 7, 0, 1, 97, 0, 3, 104, 105],
+        [0x90, 3, 0, 1, 1],
+        [0x40, 2, 0, 1],
+        [0xD0, 0],
+    ]
+    for round in 0..400 {
+        let c = client(options())
+        c.connection_opened(0)
+        if round % 4 != 0 {
+            let yes = connack(0)
+            let _ = c.feed(yes, 0)
+            subscribe(mut c, "a")
+            let _ = publish(mut c, "a", "1", .AtLeastOnce, 0)
+        }
+        let data: Vec<u8> = Vec.new()
+        for _ in 0..1 + rng.below(6) {
+            for b in samples[rng.below(samples.len())] { data.push(b) }
+        }
+        for _ in 0..rng.below(6) { data[rng.below(data.len())] = rng.below(256).to_u8() }
+        let at: u64 = 0
+        while at < data.len() {
+            let next = std.num.min(at + 1 + rng.below(9), data.len())
+            let part = data.slice(at, next)
+            let _ = c.feed(part, rng.below(100_000))
+            let _ = c.tick(rng.below(100_000))
+            at = next
+        }
+    }
+}
