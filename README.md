@@ -41,6 +41,16 @@ installs the tagged dependency in an empty package cache and checks its output.
 and a message from a second publisher. It needs Python 3, `mosquitto` and
 `mosquitto_pub` on PATH.
 
+## Related Blood libraries
+
+- [onvif.blood](https://github.com/rvben/onvif.blood) Discover cameras, request stream URLs and control pan, tilt and zoom.
+- [vision.blood](https://github.com/rvben/vision.blood) Prepare images for detection, measure motion and track objects.
+- [rtsp.blood](https://github.com/rvben/rtsp.blood) Negotiate camera streams and parse RTSP, SDP and RTP packets.
+- [onnx.blood](https://github.com/rvben/onnx.blood) Run float32 models with an installed copy of ONNX Runtime.
+- [rtc.blood](https://github.com/rvben/rtc.blood) Send media over WebRTC with an experimental transport.
+- [h264.blood](https://github.com/rvben/h264.blood) Decode progressive H.264 video into YCbCr planes in pure Blood.
+- [bitstream.blood](https://github.com/rvben/bitstream.blood) Read H.264 and H.265 picture headers for hardware decoding.
+
 ## License
 
 [MIT](LICENSE).
