@@ -54,6 +54,18 @@ tests even when Blood has cached their results.
 and a message from a second publisher. It needs Python 3, `mosquitto` and
 `mosquitto_pub` on PATH.
 
+## Try another compiler
+
+From the repository root, run the checks and [example](example/main.blood)
+with a specific Blood executable. Use an absolute path to the unpacked compiler.
+
+```sh
+make compat BLOOD=/path/to/blood
+```
+
+The target prints the compiler version, ignores workspace toolchain pins for this
+run and reruns the tests without cached verdicts.
+
 ## Related Blood libraries
 
 - [onvif.blood](https://github.com/rvben/onvif.blood) Discover cameras, request stream URLs and control pan, tilt and zoom.
