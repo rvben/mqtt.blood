@@ -135,7 +135,8 @@ pub fn Client.disconnect(mut c: Client) {
 
 /// Publishes a message. A QoS 1 message is kept until acknowledged, also while
 /// disconnected, and a newer retained message replaces an unsent one of the same
-/// topic. Returns false when a QoS 0 message is dropped because there is no
+/// topic. A rejected replacement leaves the queue intact.
+/// Returns false when a QoS 0 message is dropped because there is no
 /// connection or the output is full.
 pub fn Client.publish(mut c: Client, move message: Message, now_ms: u64) -> bool fails { Error } {
     if !valid_topic(message.topic) { fail .BadTopic }
@@ -149,19 +150,30 @@ pub fn Client.publish(mut c: Client, move message: Message, now_ms: u64) -> bool
         return true
     }
     if size > c.options.max_queued_bytes { fail .TooLarge }
+    // Several retained messages for a topic can await retry after a disconnect.
+    // Check both limits before removing any of them.
+    let remaining = c.queued_bytes
+    let count = c.queue.len()
     if message.retain {
+        for q in c.queue {
+            if replaces(q, message.topic) {
+                remaining -= message_size(q.message)
+                count -= 1
+            }
+        }
+    }
+    if count >= c.options.max_queued || size > c.options.max_queued_bytes - remaining {
+        fail .QueueFull
+    }
+    if count < c.queue.len() {
         let i: u64 = 0
         while i < c.queue.len() {
-            if c.queue[i].sent_ms.is_none() && c.queue[i].message.retain && c.queue[i].message.topic == message.topic {
-                c.queued_bytes = c.queued_bytes - message_size(c.queue[i].message)
+            if replaces(c.queue[i], message.topic) {
                 let _ = try std.Vec.remove(mut c.queue, i)
             } else {
                 i = i + 1
             }
         }
-    }
-    if c.queue.len() >= c.options.max_queued || c.queued_bytes + size > c.options.max_queued_bytes {
-        fail .QueueFull
     }
     let id = c.fresh_id()
     let sent_ms: Option<u64> = .None
@@ -170,9 +182,13 @@ pub fn Client.publish(mut c: Client, move message: Message, now_ms: u64) -> bool
         c.last_write_ms = now_ms
         sent_ms = .Some(now_ms)
     }
-    c.queued_bytes = c.queued_bytes + size
+    c.queued_bytes = remaining + size
     c.queue.push(Queued { id, message, sent_ms, sent_before: connected })
     true
+}
+
+priv fn replaces(q: Queued, topic: str) -> bool {
+    q.sent_ms.is_none() && q.message.retain && q.message.topic == topic
 }
 
 priv fn message_size(m: Message) -> u64 { m.topic.len() + m.payload.len() }
