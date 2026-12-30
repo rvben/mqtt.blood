@@ -5,7 +5,7 @@ Use MQTT 3.1.1 in Blood with caller-managed networking.
 ## Install
 
 ```sh
-blood pkg add github:rvben/mqtt.blood@v0.1.0 --name mqtt
+blood pkg add github:rvben/mqtt.blood@v0.1.1 --name mqtt
 ```
 
 This workspace uses Blood 0.0.23.
