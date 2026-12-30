@@ -37,6 +37,19 @@ Connected. SUBSCRIBE ready to send.
 checks the current commit in a separate project. After a release, `make installed`
 installs the tagged dependency in an empty package cache and checks its output.
 
+For fast feedback in the same workspace, use `make test`. When a trusted
+runner recreates the checkout at the same absolute path, it can also retain
+the compiler database outside the source tree between runs.
+
+```sh
+make test-cached TEST_DB="$HOME/.cache/mqtt-tests/0.0.23"
+```
+
+Use a separate directory per checkout path, platform and compiler version.
+Never import a database from untrusted builds. A different checkout path
+needs a fresh database. Use `make check` for full validation. It runs the
+tests even when Blood has cached their results.
+
 `make interop` runs a local Mosquitto broker and checks CONNECT, SUBSCRIBE
 and a message from a second publisher. It needs Python 3, `mosquitto` and
 `mosquitto_pub` on PATH.

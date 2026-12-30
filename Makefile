@@ -4,7 +4,15 @@ export BLOOD_JOBS ?= 2
 
 .PHONY: check lint test example outside installed
 
+# A full validation executes each test, even when the compiler has a verdict.
+check: export BLOOD_NO_VERDICT_CACHE := 1
 check: lint test example
+
+# Persist just this workspace's test database between trusted checkouts.
+.PHONY: test-cached
+test-cached:
+	@case "$(TEST_DB)" in /*) ;; *) echo "set TEST_DB to an absolute path for this checkout" >&2; exit 2;; esac
+	BLOOD_DB="$(TEST_DB)" $(BLOOD) test . --timeout 120
 
 lint:
 	$(BLOOD) check .
